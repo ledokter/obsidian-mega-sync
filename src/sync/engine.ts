@@ -96,6 +96,13 @@ export class SyncEngine {
     // Apply the file-type filter likewise.
     this.filterByType(L);
     this.filterByType(R);
+    // The config-folder policy, glob excludes and size cap are applied by the
+    // local walk only; apply them to the remote side too. Otherwise an
+    // out-of-scope file still on MEGA reads as "deleted locally" and is
+    // deleted from MEGA, or is downloaded on a device that excludes it.
+    for (const [path, r] of R) {
+      if (!this.local.isInScope(path, r.size)) R.delete(path);
+    }
 
     // Load snapshot: prefer the remote one (so multiple devices converge),
     // fall back to the locally cached one.
