@@ -11,8 +11,9 @@
 //
 // The glob exclude/include patterns (excludePatterns / includePatterns) and
 // the config-folder / bookmarks policy are handled separately in
-// LocalInventory, because they are local-walk-time decisions (folder descent,
-// config dir). The rules here are the symmetric ones applied to BOTH sides.
+// LocalInventory, because the walk applies them while descending (folder
+// pruning, config dir); LocalInventory.isInScope() applies the same rules to
+// the remote inventory.
 import type { MegaSyncSettings } from "./types";
 
 /** Basenames / folder names always excluded, regardless of settings. */

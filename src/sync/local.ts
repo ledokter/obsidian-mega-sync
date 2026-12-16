@@ -78,6 +78,20 @@ export class LocalInventory {
     }
   }
 
+  /** Whether a file is in sync scope under the rules the walk applies while
+   *  descending (config-folder policy, glob excludes, size cap), checked for
+   *  one path, so they can be applied to the remote inventory too. */
+  isInScope(path: string, size: number): boolean {
+    const config = this.app.vault.configDir;
+    if (!this.settings.syncVaultConfig && path.startsWith(`${config}/`)) {
+      return this.settings.syncBookmarks && path === `${config}/bookmarks.json` && !this.tooLarge(size);
+    }
+    if (this.tooLarge(size)) return false;
+    // The walk prunes excluded folders, so check every ancestor too.
+    const parts = path.split("/");
+    return !parts.some((_, i) => this.isExcluded(parts.slice(0, i + 1).join("/")));
+  }
+
   private isExcluded(path: string): boolean {
     if (this.alwaysExcluded().some((p) => this.match(p, path))) return true;
     if (matchesAnyPattern(this.settings.excludePatterns, path)) {
