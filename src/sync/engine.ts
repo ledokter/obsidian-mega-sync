@@ -223,7 +223,8 @@ export class SyncEngine {
   /** Abort the sync if the share of modifying/deleting ops exceeds the
    *  configured percentage. Protects against mass deletions when one side
    *  appears empty (wrong vault, lost snapshot, …). `100` disables the guard;
-   *  the exact-100%/100% case (every file changes) is allowed. */
+   *  the exact-100%/100% case (every file changes) is allowed only when the
+   *  plan deletes nothing. */
   private guardModifyPercentage(plan: SyncOp[], L: Map<string, FileEntry>, R: Map<string, RemoteFile>): void {
     const pct = this.settings.protectModifyPercentage;
     if (pct >= 100) return;
@@ -232,9 +233,11 @@ export class SyncEngine {
     if (total === 0) return;
     const modifyDelete = plan.filter((o) => o.type !== "skip").length;
     const ratio = (modifyDelete * 100) / total;
-    // Special case: if literally everything changes, allow it (legitimate full
-    // bootstrap / wipe-and-restore). Otherwise enforce the threshold.
-    if (modifyDelete === total) return;
+    // Special case: if literally everything changes without any deletion,
+    // allow it (e.g. a full re-upload). A plan that deletes every file is the
+    // wrongly-empty-side case this guard exists for: enforce the threshold.
+    const deletes = plan.some((o) => o.type === "deleteRemote" || o.type === "deleteLocal");
+    if (modifyDelete === total && !deletes) return;
     if (ratio >= pct) {
       const msg =
         `Aborted: ${modifyDelete}/${total} files (${ratio.toFixed(0)}%) would change, ` +
