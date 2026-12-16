@@ -457,37 +457,11 @@ export class SyncEngine {
     const path = op.path;
     switch (op.type) {
       case "upload": {
-        const buf = await this.local.read(path);
-        const remote = await this.mega.upload(path, Buffer.from(buf));
-        R.set(path, remote);
-        const hash = await hashContent(buf, this.settings.verifyContentHash);
-        const prevL = L.get(path);
-        L.set(path, { path, mtime: prevL?.mtime ?? Date.now(), size: buf.byteLength, hash });
-        result.uploaded++;
-        result.transfers.push({ path, direction: "upload", at: Date.now() });
-        this.logger.ok(`↑ ${path}`);
-        if (isMergeableText(path, buf.byteLength)) {
-          await this.mergeCache.set(path, new TextDecoder("utf-8").decode(buf));
-        }
+        await this.upload(path, L, R, result);
         break;
       }
       case "download": {
-        const buf = await this.mega.download(path);
-        const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
-        await this.local.write(path, ab);
-        const hash = await hashContent(ab, this.settings.verifyContentHash);
-        L.set(path, {
-          path,
-          mtime: R.get(path)?.mtime ?? Date.now(),
-          size: buf.length,
-          hash,
-        });
-        result.downloaded++;
-        result.transfers.push({ path, direction: "download", at: Date.now() });
-        this.logger.ok(`↓ ${path}`);
-        if (isMergeableText(path, buf.length)) {
-          await this.mergeCache.set(path, new TextDecoder("utf-8").decode(buf));
-        }
+        await this.download(path, path, L, R, result);
         break;
       }
       case "deleteRemote": {
@@ -521,6 +495,54 @@ export class SyncEngine {
     // (handled fully in rebuildSnapshot, but clear deletions now).
     if (op.type === "deleteRemote" || op.type === "deleteLocal") {
       delete S[path];
+    }
+  }
+
+  /** Upload the local file at `path` and record it on both sides. */
+  private async upload(
+    path: string,
+    L: Map<string, FileEntry>,
+    R: Map<string, RemoteFile>,
+    result: SyncResult,
+  ): Promise<void> {
+    const buf = await this.local.read(path);
+    const remote = await this.mega.upload(path, Buffer.from(buf));
+    R.set(path, remote);
+    const hash = await hashContent(buf, this.settings.verifyContentHash);
+    const prevL = L.get(path);
+    L.set(path, { path, mtime: prevL?.mtime ?? Date.now(), size: buf.byteLength, hash });
+    result.uploaded++;
+    result.transfers.push({ path, direction: "upload", at: Date.now() });
+    this.logger.ok(`↑ ${path}`);
+    if (isMergeableText(path, buf.byteLength)) {
+      await this.mergeCache.set(path, new TextDecoder("utf-8").decode(buf));
+    }
+  }
+
+  /** Download the remote file at `remotePath` to `localPath` and record the
+   *  local copy. */
+  private async download(
+    remotePath: string,
+    localPath: string,
+    L: Map<string, FileEntry>,
+    R: Map<string, RemoteFile>,
+    result: SyncResult,
+  ): Promise<void> {
+    const buf = await this.mega.download(remotePath);
+    const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+    await this.local.write(localPath, ab);
+    const hash = await hashContent(ab, this.settings.verifyContentHash);
+    L.set(localPath, {
+      path: localPath,
+      mtime: R.get(remotePath)?.mtime ?? Date.now(),
+      size: buf.length,
+      hash,
+    });
+    result.downloaded++;
+    result.transfers.push({ path: localPath, direction: "download", at: Date.now() });
+    this.logger.ok(`↓ ${localPath}`);
+    if (isMergeableText(localPath, buf.length)) {
+      await this.mergeCache.set(localPath, new TextDecoder("utf-8").decode(buf));
     }
   }
 
@@ -572,10 +594,9 @@ export class SyncEngine {
   }
 
   /** Conflict resolution: try an automatic text merge first (see
-   *  tryAutoMerge); otherwise keep both files. The remote copy is renamed to
-   *  a `<name>.conflict-<ts>.<ext>` file (so both versions survive on
-   *  remote), then the local version is uploaded. The local file keeps its
-   *  name. */
+   *  tryAutoMerge); otherwise keep both versions on both sides: the remote
+   *  one as a `<name>.conflict-<ts>.<ext>` copy, the local one at its own
+   *  path. */
   private async resolveConflict(
     path: string,
     L: Map<string, FileEntry>,
@@ -616,59 +637,20 @@ export class SyncEngine {
     const ext = dot > 0 ? path.slice(dot) : "";
     const conflictName = `${base}.conflict-${ts}${ext}`;
 
+    // The remote version becomes the conflict copy on both sides (downloaded
+    // under that name, then renamed on MEGA); the local version stays at
+    // `path` and is uploaded there. Registering the copy on both sides keeps
+    // the next run from flagging it as a fresh conflict.
     const remote = R.get(path);
     if (remote) {
-      try {
-        const newName = conflictName.split("/").pop();
-        if (newName) await this.mega.rename(path, newName);
-        R.delete(path);
-        // Register the renamed file under its new path so the snapshot
-        // rebuilt at the end of this run knows it exists on both sides —
-        // otherwise the next sync sees an "unknown" remote file at this path
-        // and re-flags it as a fresh conflict, stacking suffixes forever.
-        R.set(conflictName, { ...remote, path: conflictName });
-        result.conflicts++;
-        this.logger.warn(`Conflict on "${path}" — kept remote copy as "${conflictName}".`);
-      } catch (e) {
-        this.logger.error(`Could not rename conflicting remote "${path}".`, e);
-        result.errors++;
-      }
+      await this.download(path, conflictName, L, R, result);
+      await this.mega.rename(path, conflictName.split("/").pop() ?? conflictName);
+      R.delete(path);
+      R.set(conflictName, { ...remote, path: conflictName });
+      result.conflicts++;
+      this.logger.warn(`Conflict on "${path}" — kept remote copy as "${conflictName}".`);
     }
-
-    // Also keep a local conflict copy of the current local version, so both
-    // versions survive on the local side too.
-    const local = L.get(path);
-    if (local) {
-      try {
-        await this.local.renameLocal(path, conflictName);
-        // Re-read the renamed file into inventory so it gets uploaded too.
-        L.delete(path);
-        L.set(conflictName, { path: conflictName, mtime: local.mtime, size: local.size });
-      } catch (e) {
-        this.logger.error(`Could not create local conflict copy for "${path}".`, e);
-      }
-    }
-
-    // Now upload the local (possibly renamed-away) original — but we renamed it,
-    // so we instead download nothing; the local conflict copy will be uploaded
-    // in a subsequent sync. To converge within this run, upload it now if it
-    // still exists.
-    if (await this.local.exists(path)) {
-      try {
-        const buf = await this.local.read(path);
-        const remote2 = await this.mega.upload(path, Buffer.from(buf));
-        R.set(path, remote2);
-        const hash = await hashContent(buf, this.settings.verifyContentHash);
-        const prevL = L.get(path);
-        L.set(path, { path, mtime: prevL?.mtime ?? Date.now(), size: buf.byteLength, hash });
-        result.uploaded++;
-        result.transfers.push({ path, direction: "upload", at: Date.now() });
-        this.logger.ok(`↑ ${path} (after conflict)`);
-      } catch (e) {
-        this.logger.error(`Could not re-upload "${path}" after conflict.`, e);
-        result.errors++;
-      }
-    }
+    if (L.has(path)) await this.upload(path, L, R, result);
   }
 
   /** Rebuild the snapshot from the post-sync L and R maps. */
