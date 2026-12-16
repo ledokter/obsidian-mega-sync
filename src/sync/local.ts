@@ -132,19 +132,6 @@ export class LocalInventory {
       await this.app.vault.adapter.remove(path);
     }
   }
-
-  /** Rename a local file (for conflict copies). */
-  async renameLocal(path: string, newPath: string): Promise<void> {
-    const parent = newPath.split("/").slice(0, -1).join("/");
-    if (parent && !(await this.app.vault.adapter.exists(parent))) {
-      await this.app.vault.adapter.mkdir(parent);
-    }
-    await this.app.vault.adapter.rename(path, newPath);
-  }
-
-  exists(path: string): Promise<boolean> {
-    return this.app.vault.adapter.exists(path);
-  }
 }
 
 export function localVault(app: App): Vault {
