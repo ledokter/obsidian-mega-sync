@@ -671,7 +671,11 @@ export class SyncEngine {
     }
   }
 
-  /** Rebuild the snapshot from the post-sync L and R maps. */
+  /** Rebuild the snapshot from the post-sync L and R maps. Only paths present
+   *  on both sides are recorded: a path on one side only is a transfer that
+   *  failed, timed out or was never reached (stopped run). Recording it would
+   *  make the next run read the missing side as a deletion and delete the
+   *  surviving copy; leaving it out makes the next run retry the transfer. */
   private rebuildSnapshot(
     snapshot: SyncSnapshot,
     L: Map<string, FileEntry>,
@@ -680,23 +684,17 @@ export class SyncEngine {
     const files: Record<string, FileEntry> = {};
     for (const [path, l] of L) {
       const r = R.get(path);
-      // Prefer the local mtime (authoritative for local edits); keep size from
-      // whichever side matches. The hash (when known) always comes from L —
-      // it's only ever captured at transfer time, on the buffer that just
-      // passed through this device (see execute()).
+      if (!r) continue;
+      // Prefer the local mtime (authoritative for local edits) and the remote
+      // size. The hash (when known) always comes from L — it's only ever
+      // captured at transfer time, on the buffer that just passed through
+      // this device (see execute()).
       files[path] = {
         path,
         mtime: l.mtime,
-        size: r ? r.size : l.size,
+        size: r.size,
         hash: l.hash,
       };
-    }
-    // Any remote file not present locally (e.g. conflict copies we just
-    // created) should also be recorded.
-    for (const [path, r] of R) {
-      if (!files[path]) {
-        files[path] = { path, mtime: r.mtime, size: r.size };
-      }
     }
     snapshot.files = files;
   }
